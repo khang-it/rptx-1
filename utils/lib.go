@@ -10,16 +10,26 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
+	_ "embed"
+
+	"github.com/dustin/go-humanize"
 	"github.com/pdfcpu/pdfcpu/pkg/api"
 	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
 	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/types"
+	"github.com/skip2/go-qrcode"
 
 	"github.com/signintech/gopdf"
 	"github.com/xuri/excelize/v2"
+	"suntech.com.vn/skylib/skyutl.git/skyutl"
 )
+
+//go:embed fonts/Arial.ttf
+var ArialFont []byte
 
 const (
 	BUFFER_SIZE = 1024 * 1024
@@ -64,6 +74,23 @@ type ExcelConfig struct {
 	Headers   [][]interface{}
 	Data      [][]interface{}
 	Formats   map[string]string
+}
+
+type ReceiptOption struct {
+	Logo      []byte
+	InvoiceID string
+	QRData    string
+}
+
+type Item struct {
+	No       int
+	Name     string
+	Quantity int
+	Price    float64
+}
+
+func FormatNumber(n float64) string {
+	return humanize.Commaf(n)
 }
 
 func AddDataToRequest(r *http.Request) *http.Request {
@@ -132,6 +159,7 @@ func ShowBody(r *http.Request) {
 		bodyMap = make(map[string]interface{})
 	}
 
+	fmt.Println("ShowBody:", skyutl.JsonPrettyAny(bodyMap))
 	r.Body = io.NopCloser(&buf)
 }
 
@@ -234,16 +262,13 @@ func GeneratePDF(conf *gopdf.Config, text string) ([]byte, error) {
 	pdf.Start(*conf)
 	pdf.AddPage()
 
-	pathFontArial, _ := GetPath("utils", "fonts", "Arial.ttf")
-	//fmt.Println("Path font:", pathFontArial)
-
 	// Load font
-	err := pdf.AddTTFFont("arial", pathFontArial)
+	err := pdf.AddTTFFontByReader("arial", bytes.NewReader(ArialFont))
 	if err != nil {
-		log.Println("Error loading font:", err)
 		return nil, err
 	}
 
+	// Set font
 	err = pdf.SetFont("arial", "", 24)
 	if err != nil {
 		log.Println("Error setting font:", err)
@@ -337,6 +362,10 @@ func MergePDFs(data ...[]byte) ([]byte, error) {
 	return mergedData, nil
 }
 
+func MergePDF(data [][]byte) ([]byte, error) {
+	return MergePDFs(data...)
+}
+
 func AddPageNumbers(input []byte) ([]byte, error) {
 	conf := model.NewDefaultConfiguration()
 
@@ -380,4 +409,191 @@ func AddPageNumbers(input []byte) ([]byte, error) {
 	}
 
 	return outputBytes, nil
+}
+
+func RelPathFromThisFile(parts ...string) (string, error) {
+	_, filename, _, ok := runtime.Caller(0)
+	if !ok {
+		return "", fmt.Errorf("Cannot get caller info")
+	}
+	basePath := filepath.Dir(filename)
+	fullPath := filepath.Join(append([]string{basePath}, parts...)...)
+	return fullPath, nil
+}
+
+func GenerateReceiptPDF(items []Item) ([]byte, error) {
+	const pageWidth = 226.77 // 80mm in point
+	const margin = 10.0
+	const lineHeight = 14.0
+	const fontSize = 12.0
+	const colNameWidth = 90.0
+
+	pageHeight := 50.0 + float64(len(items))*lineHeight + 40
+	conf := gopdf.Config{PageSize: gopdf.Rect{W: pageWidth, H: pageHeight}}
+
+	pdf := gopdf.GoPdf{}
+	pdf.Start(conf)
+	pdf.AddPage()
+
+	err := pdf.AddTTFFontByReader("arial", bytes.NewReader(ArialFont))
+	if err != nil {
+		return nil, err
+	}
+	err = pdf.SetFont("arial", "", fontSize)
+	if err != nil {
+		return nil, err
+	}
+
+	title := "HÓA ĐƠN BÁN HÀNG"
+	textWidth, _ := pdf.MeasureTextWidth(title)
+	pdf.SetXY((pageWidth-textWidth)/2, margin)
+	pdf.Text(title)
+
+	y := margin + lineHeight*2
+
+	pdf.SetXY(margin, y)
+	pdf.Text("STT  Tên hàng     SL     Giá  Thành tiền")
+	y += lineHeight
+
+	var total float64
+	for _, item := range items {
+		pdf.SetXY(margin, y)
+		pdf.Text(fmt.Sprintf("%-4d", item.No))
+
+		name := item.Name
+		if len(name) > 16 {
+			name = name[:16] + "…"
+		}
+		pdf.SetXY(margin+22, y)
+		pdf.Text(name)
+
+		pdf.SetXY(margin+colNameWidth, y)
+		pdf.Text(fmt.Sprintf("%5d", item.Quantity))
+
+		pdf.SetXY(margin+colNameWidth+30, y)
+		pdf.Text(fmt.Sprintf("%7s", FormatNumber(item.Price)))
+
+		amount := float64(item.Quantity) * item.Price
+		pdf.SetXY(margin+colNameWidth+70, y)
+		pdf.Text(fmt.Sprintf("%10s", FormatNumber(amount)))
+
+		total += amount
+		y += lineHeight
+	}
+
+	y += lineHeight
+	pdf.SetXY(margin, y)
+	pdf.Text(fmt.Sprintf("TỔNG CỘNG: %s", FormatNumber(total)))
+
+	var buf bytes.Buffer
+	err = pdf.Write(&buf)
+	if err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func GenerateReceiptPDFWithLogo(items []Item, total float64, opt ReceiptOption) ([]byte, error) {
+	pdf := gopdf.GoPdf{}
+	const lineHeight = 14.0
+	pageWidth := 80.0 * 2.83465 // 80mm to pt
+	pageHeight := 100.0 + float64(len(items))*lineHeight + 40
+	conf := gopdf.Config{PageSize: gopdf.Rect{W: pageWidth, H: pageHeight}}
+	pdf.Start(conf)
+	pdf.AddPage()
+
+	// Font
+	err := pdf.AddTTFFontByReader("arial", bytes.NewReader(ArialFont)) // ArialFont là []byte
+	if err != nil {
+		return nil, err
+	}
+	pdf.SetFont("arial", "", 10)
+
+	y := 10.0
+
+	// Logo
+	if len(opt.Logo) > 0 {
+		logo, _ := gopdf.ImageHolderByReader(bytes.NewReader(opt.Logo))
+		pdf.ImageByHolder(logo, (pageWidth-60)/2, y, &gopdf.Rect{W: 60, H: 30})
+		y += 35
+	}
+
+	// Tiêu đề
+	title := "HÓA ĐƠN BÁN HÀNG"
+	titleWidth, _ := pdf.MeasureTextWidth(title)
+	pdf.SetXY((pageWidth-titleWidth)/2, y)
+	pdf.SetFont("arial", "", 12)
+	pdf.Text(title)
+	y += 20
+
+	// Table Header
+	pdf.SetFont("arial", "", 10)
+	pdf.SetXY(10, y)
+	pdf.Text("STT  Tên hàng           SL   Giá")
+	y += 12
+
+	// Danh sách mặt hàng
+	for i, item := range items {
+		pdf.SetXY(10, y)
+		line := fmt.Sprintf("%-4d %-16.16s %3d %8s", i+1, item.Name, item.Quantity, formatNumber(item.Price))
+		pdf.Text(line)
+		y += 12
+	}
+
+	y += 5
+	pdf.SetXY(10, y)
+	pdf.Text(strings.Repeat("-", 32))
+	y += 10
+
+	// Tổng tiền
+	pdf.SetXY(10, y)
+	pdf.Text(fmt.Sprintf("Tổng cộng: %24s", formatNumber(total)))
+	y += 15
+
+	// QR Code
+	qrData := opt.QRData
+	if qrData == "" {
+		qrData = CreateQRData(opt.InvoiceID, total)
+	}
+
+	qrImg, err := qrcode.Encode(qrData, qrcode.Medium, 120)
+	if err == nil {
+		qrHolder, _ := gopdf.ImageHolderByReader(bytes.NewReader(qrImg))
+		qrSize := 60.0
+		pdf.ImageByHolder(qrHolder, (pageWidth-qrSize)/2, y, &gopdf.Rect{W: qrSize, H: qrSize})
+		y += qrSize + 10
+	}
+
+	var buf bytes.Buffer
+	err = pdf.Write(&buf)
+	if err != nil {
+		log.Println("Error generating PDF:", err)
+		return nil, err
+	}
+
+	return buf.Bytes(), nil
+}
+
+func CreateQRData(invoiceID string, total float64) string {
+	return fmt.Sprintf("Hóa đơn: %s\nTổng tiền: %s VND", invoiceID, formatNumber(total))
+}
+
+func formatNumber(n float64) string {
+	str := strconv.FormatFloat(n, 'f', 0, 64)
+	out := ""
+	for i, c := range reverse(str) {
+		if i > 0 && i%3 == 0 {
+			out = "." + out
+		}
+		out = string(c) + out
+	}
+	return out
+}
+
+func reverse(s string) string {
+	runes := []rune(s)
+	for i, j := 0, len(runes)-1; i < j; i, j = i+1, j-1 {
+		runes[i], runes[j] = runes[j], runes[i]
+	}
+	return string(runes)
 }
